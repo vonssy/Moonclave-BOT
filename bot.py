@@ -11,24 +11,27 @@ from base58 import b58encode, b58decode
 from nacl.signing import SigningKey
 from datetime import datetime, timezone
 from colorama import *
-import asyncio, random, json, pytz, sys, re, os
-
-wib = pytz.timezone('Asia/Jakarta')
+import asyncio, random, json, sys, re, os
 
 class Moonclave:
     def __init__(self) -> None:
         self.BASE_API = "https://rewards.moonclave.fun"
-        self.WEB_ID = "642f4303-de86-4213-8abb-497d46480e71"
-        self.ORG_ID = "9632155b-84c5-4152-a27d-f0617877a785"
-        self.RULES_ID = "ad7c1eeb-9ee9-4822-89b3-7777580899b7"
+
+        self.IDS = {
+            "website": "642f4303-de86-4213-8abb-497d46480e71",
+            "organization": "9632155b-84c5-4152-a27d-f0617877a785",
+            "checkin_rules": "ad7c1eeb-9ee9-4822-89b3-7777580899b7",
+        }
+        
         self.REF_CODE = "D7EM4VN5" # U can change it with yours.
+
         self.USE_PROXY = False
         self.ROTATE_PROXY = False
-        self.HEADERS = {}
+        
         self.proxies = []
         self.proxy_index = 0
         self.account_proxies = {}
-        self.header_cookies = {}
+        self.accounts = {}
         
         self.USER_AGENTS = [
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -48,7 +51,7 @@ class Moonclave:
 
     def log(self, message):
         print(
-            f"{Fore.CYAN + Style.BRIGHT}[ {datetime.now().astimezone(wib).strftime('%x %X %Z')} ]{Style.RESET_ALL}"
+            f"{Fore.CYAN + Style.BRIGHT}[ {datetime.now().strftime('%x %X')} ]{Style.RESET_ALL}"
             f"{Fore.WHITE + Style.BRIGHT} | {Style.RESET_ALL}{message}",
             flush=True
         )
@@ -153,37 +156,40 @@ class Moonclave:
 
         return proxy_url
     
-    def extract_cookies(self, address, response, jar=SimpleCookie()):
-        if address in self.header_cookies:
-            jar.load(self.header_cookies[address])
-
+    def extract_cookies(self, address: str, response: object):
+        existing = self.accounts[address].get("cookies", {})
+        
+        jar = SimpleCookie()
+        
+        for k, v in existing.items():
+            jar[k] = v
+        
         for h in response.headers.getall("Set-Cookie", []):
             jar.load(h)
+        
+        self.accounts[address]["cookies"] = {
+            k: m.value for k, m in jar.items()
+        }
 
-        jar["referral_code"] = self.REF_CODE
-
-        self.header_cookies[address] = "; ".join(f"{k}={m.value}" for k, m in jar.items())
-
-        return self.header_cookies[address]
+        return self.accounts[address]["cookies"]
     
     def initialize_headers(self, address: str):
-        if address not in self.HEADERS:
-            self.HEADERS[address] = {
-                "Accept": "*/*",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-                "Cache-Control": "no-cache",
-                "Origin": "https://rewards.moonclave.fun",
-                "Pragma": "no-cache",
-                "Referer": "https://rewards.moonclave.fun/loyality",
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-origin",
-                "User-Agent": random.choice(self.USER_AGENTS)
-            }
+        headers = {
+            "Accept": "*/*",
+            "Accept-Encoding": "gzip, deflate, br",
+            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Cache-Control": "no-cache",
+            "Origin": "https://rewards.moonclave.fun",
+            "Pragma": "no-cache",
+            "Referer": "https://rewards.moonclave.fun/loyality",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+            "User-Agent": self.accounts[address]["user_agent"]
+        }
 
-        return self.HEADERS[address].copy()
-        
+        return headers.copy()
+    
     def generate_signing_key(self, private_key: str):
         try:
             decode_account = b58decode(private_key)
@@ -333,10 +339,13 @@ class Moonclave:
         for attempt in range(retries):
             connector, proxy, proxy_auth = self.build_proxy_config(proxy_url)
             try:
+                cookies = self.accounts[address].get("cookies", {})
                 headers = self.initialize_headers(address)
 
                 async with ClientSession(connector=connector, timeout=ClientTimeout(total=60)) as session:
-                    async with session.get(url=url, headers=headers, proxy=proxy, proxy_auth=proxy_auth) as response:
+                    async with session.get(
+                        url=url, headers=headers, cookies=cookies, proxy=proxy, proxy_auth=proxy_auth
+                    ) as response:
                         await self.ensure_ok(response)
                         self.extract_cookies(address, response)
                         return await response.json()
@@ -353,20 +362,22 @@ class Moonclave:
 
         return None
     
-    async def auth_credentials(self, signing_key: str, address: str, csrf_token: str, proxy_url=None, retries=5):
+    async def auth_credentials(self, signing_key: bytes, address: str, csrf_token: str, proxy_url=None, retries=5):
         url = f"{self.BASE_API}/api/auth/callback/credentials"
         
         for attempt in range(retries):
             connector, proxy, proxy_auth = self.build_proxy_config(proxy_url)
             try:
+                cookies = self.accounts[address].get("cookies", {})
                 headers = self.initialize_headers(address)
-                headers["Cookie"] = self.header_cookies[address]
                 headers["Content-Type"] = "application/json"
                 headers["X-Requested-With"] = "XMLHttpRequest"
                 payload = self.generate_payload(signing_key, address, csrf_token)
 
                 async with ClientSession(connector=connector, timeout=ClientTimeout(total=60)) as session:
-                    async with session.post(url=url, headers=headers, json=payload, proxy=proxy, proxy_auth=proxy_auth) as response:
+                    async with session.post(
+                        url=url, headers=headers, json=payload, cookies=cookies, proxy=proxy, proxy_auth=proxy_auth
+                    ) as response:
                         await self.ensure_ok(response)
                         self.extract_cookies(address, response)
                         return True
@@ -389,16 +400,18 @@ class Moonclave:
         for attempt in range(retries):
             connector, proxy, proxy_auth = self.build_proxy_config(proxy_url)
             try:
+                cookies = self.accounts[address].get("cookies", {})
                 headers = self.initialize_headers(address)
-                headers["Cookie"] = self.header_cookies[address]
                 params = {
-                    "websiteId": self.WEB_ID, 
-                    "organizationId": self.ORG_ID, 
+                    "websiteId": self.IDS["website"], 
+                    "organizationId": self.IDS["organization"], 
                     "walletAddress": address
                 }
                 
                 async with ClientSession(connector=connector, timeout=ClientTimeout(total=60)) as session:
-                    async with session.get(url=url, headers=headers, params=params, proxy=proxy, proxy_auth=proxy_auth) as response:
+                    async with session.get(
+                        url=url, headers=headers, params=params, cookies=cookies, proxy=proxy, proxy_auth=proxy_auth
+                    ) as response:
                         await self.ensure_ok(response)
                         return await response.json()
             except (Exception, ClientResponseError) as e:
@@ -415,17 +428,19 @@ class Moonclave:
         return None
     
     async def complete_checkin(self, address: str, proxy_url=None, retries=5):
-        url = f"{self.BASE_API}/api/loyalty/rules/{self.RULES_ID}/complete"
+        url = f"{self.BASE_API}/api/loyalty/rules/{self.IDS['checkin_rules']}/complete"
         
         for attempt in range(retries):
             connector, proxy, proxy_auth = self.build_proxy_config(proxy_url)
             try:
+                cookies = self.accounts[address].get("cookies", {})
                 headers = self.initialize_headers(address)
-                headers["Cookie"] = self.header_cookies[address]
                 headers["Content-Type"] = "application/json"
                 
                 async with ClientSession(connector=connector, timeout=ClientTimeout(total=60)) as session:
-                    async with session.post(url=url, headers=headers, proxy=proxy, proxy_auth=proxy_auth) as response:
+                    async with session.post(
+                        url=url, headers=headers, cookies=cookies, proxy=proxy, proxy_auth=proxy_auth
+                    ) as response:
                         result = await response.json()
 
                         if response.status == 400:
@@ -471,7 +486,7 @@ class Moonclave:
 
             return False
     
-    async def process_user_login(self, signing_key: str, address: str, proxy_url=None):
+    async def process_user_login(self, signing_key: bytes, address: str, proxy_url=None):
         is_valid = await self.process_check_connection(address, proxy_url)
         if not is_valid: return False
 
@@ -493,7 +508,7 @@ class Moonclave:
 
         return True
 
-    async def process_accounts(self, signing_key: str, address: str, proxy_url=None):
+    async def process_accounts(self, signing_key: bytes, address: str, proxy_url=None):
         logined = await self.process_user_login(signing_key, address, proxy_url)
         if not logined: return False
 
@@ -557,6 +572,12 @@ class Moonclave:
                     address = self.generate_address(signing_key)
                     if not address: continue
 
+                    if address not in self.accounts:
+                        self.accounts[address] = {
+                            "cookies": {"referral_code": self.REF_CODE},
+                            "user_agent": random.choice(self.USER_AGENTS)
+                        }
+
                     self.log(
                         f"{Fore.CYAN+Style.BRIGHT}Address :{Style.RESET_ALL}"
                         f"{Fore.WHITE+Style.BRIGHT} {self.mask_account(address)} {Style.RESET_ALL}"
@@ -565,7 +586,7 @@ class Moonclave:
                     await self.process_accounts(signing_key, address)
                     await asyncio.sleep(random.uniform(2.0, 3.0))
 
-                self.log(f"{Fore.CYAN + Style.BRIGHT}={Style.RESET_ALL}"*72)
+                self.log(f"{Fore.CYAN + Style.BRIGHT}={Style.RESET_ALL}"*60)
                 
                 delay = 24 * 60 * 60
                 while delay > 0:
@@ -573,7 +594,7 @@ class Moonclave:
                     print(
                         f"{Fore.CYAN+Style.BRIGHT}[ Wait for{Style.RESET_ALL}"
                         f"{Fore.WHITE+Style.BRIGHT} {formatted_time} {Style.RESET_ALL}"
-                        f"{Fore.CYAN+Style.BRIGHT}... ]{Style.RESET_ALL}"
+                        f"{Fore.CYAN+Style.BRIGHT}]{Style.RESET_ALL}"
                         f"{Fore.WHITE+Style.BRIGHT} | {Style.RESET_ALL}"
                         f"{Fore.BLUE+Style.BRIGHT}All Accounts Have Been Processed...{Style.RESET_ALL}",
                         end="\r",
@@ -585,8 +606,6 @@ class Moonclave:
         except Exception as e:
             self.log(f"{Fore.RED+Style.BRIGHT}Error: {e}{Style.RESET_ALL}")
             raise e
-        except asyncio.CancelledError:
-            raise
 
 if __name__ == "__main__":
     try:
@@ -594,9 +613,8 @@ if __name__ == "__main__":
         asyncio.run(bot.main())
     except KeyboardInterrupt:
         print(
-            f"{Fore.CYAN + Style.BRIGHT}[ {datetime.now().astimezone(wib).strftime('%x %X %Z')} ]{Style.RESET_ALL}"
+            f"{Fore.CYAN + Style.BRIGHT}[ {datetime.now().strftime('%x %X')} ]{Style.RESET_ALL}"
             f"{Fore.WHITE + Style.BRIGHT} | {Style.RESET_ALL}"
             f"{Fore.RED + Style.BRIGHT}[ EXIT ] Moonclave - BOT{Style.RESET_ALL}                                       "                              
         )
-    finally:
         sys.exit(0)
